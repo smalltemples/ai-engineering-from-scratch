@@ -1,0 +1,8 @@
+{
+  "private": true,
+  "description": "Type-check and run prompt-engineering lesson (npx tsx main.ts)",
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.0"
+  }
+}

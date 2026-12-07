@@ -113,7 +113,7 @@ type ModelConfig = {
 const MODEL_CONFIGS: Readonly<Record<string, ModelConfig>> = {
   "gpt-4o": { provider: "openai", model: "gpt-4o", maxTokens: 2048, contextWindow: 128_000 },
   "claude-3.5-sonnet": { provider: "anthropic", model: "claude-sonnet-5", maxTokens: 2048, contextWindow: 1_000_000 },
-  "gemini-1.5-pro": { provider: "google", model: "gemini-2.5-pro", maxTokens: 2048, contextWindow: 1_000_000 },
+  "gemini-3.8-flash": { provider: "google", model: "gemini-3.8-flash", maxTokens: 2048, contextWindow: 1_000_000 },
 };
 
 type BuiltPrompt = {
@@ -219,6 +219,95 @@ type SimulatedResponse = {
   finishReason: string;
 };
 
+function geminiApiKey(): string | undefined {
+  return process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY;
+}
+
+/** Live Gemini via REST; other providers keep using simulateLlmCall. Set GEMINI_API_KEY in the environment. */
+async function callGeminiLive(request: GoogleRequest): Promise<SimulatedResponse> {
+  const apiKey = geminiApiKey();
+  if (!apiKey) {
+    throw new Error("GEMINI_API_KEY or GOOGLE_API_KEY is required for live Gemini calls.");
+  }
+
+  const url =
+    "https://generativelanguage.googleapis.com/v1beta/models/" +
+    encodeURIComponent(request.model) +
+    ":generateContent";
+
+  const body = {
+    contents: request.contents.map((c) => ({
+      role: c.role,
+      parts: c.parts.map((p) => ({ text: p.text })),
+    })),
+    generationConfig: request.generationConfig,
+  };
+
+  const start = Date.now();
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-goog-api-key": apiKey,
+    },
+    body: JSON.stringify(body),
+  });
+
+  const latencyMs = Date.now() - start;
+  const raw = (await res.json()) as {
+    error?: { message?: string; code?: number };
+    candidates?: ReadonlyArray<{
+      content?: { parts?: ReadonlyArray<{ text?: string }> };
+      finishReason?: string;
+    }>;
+    usageMetadata?: {
+      promptTokenCount?: number;
+      candidatesTokenCount?: number;
+      totalTokenCount?: number;
+    };
+  };
+
+  if (!res.ok) {
+    const msg = raw.error?.message ?? res.statusText;
+    throw new Error("Gemini API " + res.status + ": " + msg);
+  }
+
+  const text =
+    raw.candidates?.[0]?.content?.parts
+      ?.map((p) => p.text ?? "")
+      .join("")
+      .trim() ?? "";
+
+  if (!text) {
+    throw new Error("Gemini returned no text (finishReason: " + (raw.candidates?.[0]?.finishReason ?? "unknown") + ")");
+  }
+
+  const prompt = raw.usageMetadata?.promptTokenCount ?? 0;
+  const completion = raw.usageMetadata?.candidatesTokenCount ?? 0;
+  const total = raw.usageMetadata?.totalTokenCount ?? prompt + completion;
+
+  return {
+    response: text,
+    tokensUsed: { prompt, completion, total },
+    latencyMs,
+    finishReason: raw.candidates?.[0]?.finishReason ?? "STOP",
+  };
+}
+
+async function dispatchLlmCall(
+  modelName: string,
+  request: ProviderRequest,
+  cfg: ModelConfig,
+): Promise<SimulatedResponse> {
+  if (cfg.provider === "google" && geminiApiKey()) {
+    return callGeminiLive(request as GoogleRequest);
+  }
+  if (cfg.provider === "google") {
+    console.warn("  [gemini] GEMINI_API_KEY not set — using simulated response.");
+  }
+  return simulateLlmCall(modelName, request);
+}
+
 function simulateLlmCall(modelName: string, request: ProviderRequest): SimulatedResponse {
   const promptHash = createHash("md5").update(JSON.stringify(request)).digest("hex").slice(0, 8);
   const responses: Record<string, SimulatedResponse> = {
@@ -234,8 +323,8 @@ function simulateLlmCall(modelName: string, request: ProviderRequest): Simulated
       latencyMs: 720,
       finishReason: "end_turn",
     },
-    "gemini-1.5-pro": {
-      response: "[Gemini 1.5 Pro " + promptHash + "] Simulated response. Comprehensive grounding.",
+    "gemini-3.8-flash": {
+      response: "[Gemini 3.8 Flash " + promptHash + "] Simulated response. Comprehensive grounding.",
       tokensUsed: { prompt: 155, completion: 42, total: 197 },
       latencyMs: 900,
       finishReason: "STOP",
@@ -323,7 +412,10 @@ type ModelResult = {
   requestPayload: ProviderRequest;
 };
 
-function runPromptTest(prompt: BuiltPrompt, models: readonly string[] = Object.keys(MODEL_CONFIGS)): Record<string, ModelResult> {
+async function runPromptTest(
+  prompt: BuiltPrompt,
+  models: readonly string[] = Object.keys(MODEL_CONFIGS),
+): Promise<Record<string, ModelResult>> {
   const out: Record<string, ModelResult> = {};
   for (const name of models) {
     const cfg = MODEL_CONFIGS[name];
@@ -332,7 +424,7 @@ function runPromptTest(prompt: BuiltPrompt, models: readonly string[] = Object.k
     }
     const request = FORMATTERS[cfg.provider](prompt, cfg);
     const start = Date.now();
-    const response = simulateLlmCall(name, request);
+    const response = await dispatchLlmCall(name, request, cfg);
     out[name] = {
       response: response.response,
       tokens: response.tokensUsed,
@@ -356,7 +448,7 @@ function compareModels(results: Record<string, ModelResult>, criteria: Criteria)
   return ranked;
 }
 
-function main(): void {
+async function main(): Promise<void> {
   console.log("=".repeat(60));
   console.log("  PROMPT PATTERN CATALOG");
   console.log("=".repeat(60));
@@ -380,8 +472,11 @@ function main(): void {
   });
   console.log("\n  System: " + prompt.system);
   console.log("  Temperature: " + prompt.temperature);
+  if (geminiApiKey()) {
+    console.log("\n  Gemini: live API (GEMINI_API_KEY set). OpenAI/Anthropic remain simulated.");
+  }
 
-  const results = runPromptTest(prompt);
+  const results = await runPromptTest(prompt);
   for (const [model, r] of Object.entries(results)) {
     console.log("\n  [" + model + "]");
     console.log("    Response: " + r.response.slice(0, 100));
@@ -401,13 +496,13 @@ function main(): void {
         priority: "clarity over comprehensiveness",
         task: "Explain what an API rate limit is and why it exists.",
       },
-      criteria: { maxWords: 200, requiredKeywords: ["Simulated"], forbiddenPhrases: ["in conclusion"] },
+      criteria: { maxWords: 200, forbiddenPhrases: ["in conclusion"] },
     },
     {
       name: "Chain-of-Thought: Math",
       pattern: "chain_of_thought",
       variables: { problem: "20% discount on $85 vs $10 coupon. Which order saves more?" },
-      criteria: { requiredKeywords: ["Simulated"], maxWords: 300 },
+      criteria: { maxWords: 300 },
     },
     {
       name: "Guardrail: Scoped Assistant",
@@ -418,7 +513,7 @@ function main(): void {
         additional_rules: "Do not write complete solutions.",
         question: "How do I sort a list of dictionaries by a key?",
       },
-      criteria: { requiredKeywords: ["Simulated"] },
+      criteria: {},
     },
   ];
 
@@ -427,7 +522,7 @@ function main(): void {
   console.log("=".repeat(60));
   for (const test of suite) {
     const p = buildPrompt(test.pattern, test.variables);
-    const rs = runPromptTest(p);
+    const rs = await runPromptTest(p);
     const ranked = compareModels(rs, test.criteria);
     console.log("\n  Test: " + test.name);
     console.log("  Pattern: " + test.pattern);
@@ -437,4 +532,7 @@ function main(): void {
   }
 }
 
-main();
+main().catch((err: unknown) => {
+  console.error(err);
+  process.exitCode = 1;
+});
