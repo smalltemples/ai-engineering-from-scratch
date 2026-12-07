@@ -1,8 +1,10 @@
 import json
-import re
 import os
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections import Counter
-from openai import OpenAI
 
 
 GSM8K_EXAMPLES = [
@@ -157,17 +159,87 @@ def build_zero_shot_prompt(question):
     return system, user
 
 
-def call_llm(client, model, system, user, temperature=0.0):
-    response = client.chat.completions.create(
-        model=model,
-        messages=[
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
+def gemini_api_key():
+    return os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+
+
+def _gemini_generate(model, system, contents, temperature=0.0, max_tokens=1024):
+    api_key = gemini_api_key()
+    if not api_key:
+        raise RuntimeError(
+            "GEMINI_API_KEY or GOOGLE_API_KEY is required. "
+            "Export it in your shell or ~/.zshrc, then source ~/.zshrc."
+        )
+
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        + urllib.parse.quote(model, safe="")
+        + ":generateContent"
+    )
+    body = {
+        "contents": contents,
+        "generationConfig": {
+            "temperature": temperature,
+            "maxOutputTokens": max_tokens,
+        },
+    }
+    if system:
+        body["systemInstruction"] = {"parts": [{"text": system}]}
+
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="replace")
+        try:
+            detail = json.loads(err_body).get("error", {}).get("message", err_body)
+        except json.JSONDecodeError:
+            detail = err_body
+        raise RuntimeError(f"Gemini API {e.code}: {detail}") from e
+
+    candidates = raw.get("candidates") or []
+    parts = (candidates[0].get("content") or {}).get("parts") or []
+    text = "".join(p.get("text", "") for p in parts).strip()
+    if not text:
+        finish = candidates[0].get("finishReason", "unknown") if candidates else "none"
+        raise RuntimeError(f"Gemini returned no text (finishReason: {finish})")
+    return text
+
+
+def call_llm(_client, model, system, user, temperature=0.0):
+    return _gemini_generate(
+        model,
+        system,
+        [{"role": "user", "parts": [{"text": user}]}],
         temperature=temperature,
         max_tokens=1024,
     )
-    return response.choices[0].message.content
+
+
+def call_llm_messages(_client, model, messages, temperature=0.0, max_tokens=512):
+    system = None
+    contents = []
+    for message in messages:
+        role = message["role"]
+        text = message["content"]
+        if role == "system":
+            system = text
+        elif role == "assistant":
+            contents.append({"role": "model", "parts": [{"text": text}]})
+        else:
+            contents.append({"role": "user", "parts": [{"text": text}]})
+    return _gemini_generate(
+        model, system, contents, temperature=temperature, max_tokens=max_tokens
+    )
 
 
 def zero_shot_solve(question, client, model):
@@ -304,13 +376,9 @@ def react_solve(question, client, model, max_steps=5):
     ]
 
     for step in range(max_steps):
-        response = client.chat.completions.create(
-            model=model,
-            messages=messages,
-            temperature=0.0,
-            max_tokens=512,
-        )
-        text = response.choices[0].message.content.strip()
+        text = call_llm_messages(
+            client, model, messages, temperature=0.0, max_tokens=512
+        ).strip()
         messages.append({"role": "assistant", "content": text})
 
         answer_match = re.search(r"Answer:\s*\$?([\d,]+\.?\d*)", text)
@@ -505,12 +573,17 @@ TEST_QUESTIONS = [
 
 
 if __name__ == "__main__":
-    client = OpenAI(api_key=os.environ.get("OPENAI_API_KEY", "your-api-key"))
-    model = os.environ.get("LLM_MODEL", "gpt-4o")
+    model = os.environ.get("LLM_MODEL", "gemini-3.8-flash")
+    client = None
+    if not gemini_api_key():
+        raise SystemExit(
+            "Set GEMINI_API_KEY or GOOGLE_API_KEY (e.g. in ~/.zshrc), then: source ~/.zshrc"
+        )
 
     print("=" * 60)
     print("ADVANCED PROMPTING PIPELINE")
     print("Few-Shot + CoT + Self-Consistency + Tree-of-Thought")
+    print(f"Provider: Gemini ({model})")
     print("=" * 60)
 
     questions = [t["question"] for t in TEST_QUESTIONS]
