@@ -45,6 +45,39 @@ class ContextBudget:
         used = sum(self.allocations.values())
         return self.available - used
 
+    @staticmethod
+    def _compression_strategy(component):
+        name = component.lower()
+        if "conversation" in name or name == "history" or "history" in name:
+            return "Summarize older turns into rolling summaries; keep only the last N exchanges verbatim"
+        if "tool" in name:
+            return "Prune tools by query intent; drop unused schemas; send names-only summaries for rarely used tools"
+        if "retrieved" in name or "context" in name or "doc" in name:
+            return "Re-rank documents by relevance; filter below score threshold; apply lost-in-the-middle reordering"
+        if "system" in name:
+            return "Compress system instructions; move long reference material into retrieval; deduplicate rules"
+        if "query" in name or "user" in name:
+            return "Avoid truncating the user query; tighten surrounding context instead"
+        return "Lower the component max_tokens cap or split content across retrieval instead of inline paste"
+
+    def tokenWasteDetector(self, threshold_pct=30.0):
+        """Flag components using more than threshold_pct of the available context budget."""
+        flags = []
+        if self.available <= 0:
+            return flags
+        for component, tokens in self.allocations.items():
+            pct = tokens / self.available * 100
+            if pct > threshold_pct:
+                flags.append(
+                    {
+                        "component": component,
+                        "tokens": tokens,
+                        "pct_of_budget": round(pct, 1),
+                        "strategy": self._compression_strategy(component),
+                    }
+                )
+        return flags
+
     def utilization(self):
         used = sum(self.allocations.values())
         return used / self.max_tokens
@@ -62,6 +95,17 @@ class ContextBudget:
         lines.append(f"    {'Used':<25} {total_used:>6} tokens ({total_used/self.max_tokens*100:.1f}%)")
         lines.append(f"    {'Generation reserve':<25} {self.generation_reserve:>6} tokens")
         lines.append(f"    {'Remaining':<25} {self.remaining():>6} tokens")
+
+        waste = self.tokenWasteDetector()
+        if waste:
+            lines.append("")
+            lines.append("  Token waste flags (>30% of available budget):")
+            for flag in waste:
+                lines.append(
+                    f"    ! {flag['component']}: {flag['tokens']} tokens "
+                    f"({flag['pct_of_budget']}% of budget)"
+                )
+                lines.append(f"      -> {flag['strategy']}")
         return "\n".join(lines)
 
 
@@ -311,6 +355,12 @@ def run_budget_demo():
     budget.allocate("history", "user: How do I fix this?\nassistant: Check the logs." * 10, max_tokens=5000)
     budget.allocate("query", "Fix the authentication bug in the JWT validation module", max_tokens=500)
     print(budget.report())
+
+    skewed = ContextBudget(max_tokens=10000, generation_reserve=1000)
+    skewed.allocate("conversation_history", "context " * 5000, max_tokens=9000)
+    print("\n  Example: waste detector on history-heavy window")
+    for flag in skewed.tokenWasteDetector():
+        print(f"    {flag['component']} ({flag['pct_of_budget']}%): {flag['strategy']}")
 
 
 def run_reorder_demo():
