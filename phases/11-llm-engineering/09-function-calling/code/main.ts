@@ -157,6 +157,63 @@ function runCode(args: Readonly<Record<string, JsonValue>>): JsonValue {
   }
 }
 
+const USERS_TABLE: ReadonlyArray<Readonly<Record<string, JsonValue>>> = [
+  { id: 1, name: "Alice", role: "admin", age: 34 },
+  { id: 2, name: "Bob", role: "user", age: 28 },
+  { id: 3, name: "Cara", role: "user", age: 41 },
+];
+
+const TABLE_ALLOWLIST: Readonly<Record<string, ReadonlyArray<Readonly<Record<string, JsonValue>>>>> = {
+  users: USERS_TABLE,
+};
+
+const FILTER_OPS = new Set(["=", ">", "<", ">=", "<="]);
+
+function compareFilter(left: JsonValue, op: string, right: JsonValue): boolean {
+  if (op === "=") return left === right;
+  if (typeof left !== "number" || typeof right !== "number") return false;
+  if (op === ">") return left > right;
+  if (op === "<") return left < right;
+  if (op === ">=") return left >= right;
+  if (op === "<=") return left <= right;
+  return false;
+}
+
+function queryTable(args: Readonly<Record<string, JsonValue>>): JsonValue {
+  const table = String(args.table ?? "");
+  if (!(table in TABLE_ALLOWLIST)) {
+    return {
+      error: true,
+      message: "Table '" + table + "' is not allowed.",
+      allowed_tables: Object.keys(TABLE_ALLOWLIST),
+      code: "TABLE_NOT_ALLOWED",
+    };
+  }
+  const rows = TABLE_ALLOWLIST[table];
+  const columns = new Set(Object.keys(rows[0] ?? {}));
+  const rawFilters = args.filters ?? [];
+  if (!Array.isArray(rawFilters)) {
+    return { error: true, message: "filters must be an array.", code: "INVALID_FILTER" };
+  }
+  const filters: Array<{ column: string; op: string; value: JsonValue }> = [];
+  for (const item of rawFilters) {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) {
+      return { error: true, message: "Each filter must be an object with column, op, and value.", code: "INVALID_FILTER" };
+    }
+    const column = String(item.column ?? "");
+    const op = String(item.op ?? "");
+    if (!columns.has(column)) {
+      return { error: true, message: "Column '" + column + "' is not allowed.", code: "COLUMN_NOT_ALLOWED" };
+    }
+    if (!FILTER_OPS.has(op)) {
+      return { error: true, message: "Operator '" + op + "' is not allowed.", code: "OPERATOR_NOT_ALLOWED" };
+    }
+    filters.push({ column, op, value: item.value ?? null });
+  }
+  const matched = rows.filter((row) => filters.every((f) => compareFilter(row[f.column], f.op, f.value)));
+  return { table, rows: matched, count: matched.length };
+}
+
 function registerAllTools(): void {
   registerTool(
     "calculator",
@@ -220,6 +277,19 @@ function registerAllTools(): void {
     },
     runCode,
   );
+  registerTool(
+    "query_table",
+    "Query an allowlisted in-memory table with structured filters. Does not accept raw SQL.",
+    {
+      type: "object",
+      properties: {
+        table: { type: "string", description: "Allowlisted table name, e.g. 'users'" },
+        filters: { type: "array", description: "AND-ed filters: [{column, op, value}]. op is one of =, >, <, >=, <=" },
+      },
+      required: ["table"],
+    },
+    queryTable,
+  );
 }
 
 type ToolCall = { name: string; arguments: Readonly<Record<string, JsonValue>> };
@@ -238,6 +308,9 @@ function simulateModelDecision(userMessage: string): ToolCall[] {
     const m = msg.match(/[\d+\-*/().\s]{3,}/);
     if (m) return [{ name: "calculator", arguments: { expression: m[0].trim() } }];
     return [{ name: "calculator", arguments: { expression: "0" } }];
+  }
+  if (/database|query|users table/.test(msg)) {
+    return [{ name: "query_table", arguments: { table: "users", filters: [] } }];
   }
   if (/search|find|look up/.test(msg)) {
     const query = msg.replace(/search for|look up|find|search/g, "").trim();
@@ -354,6 +427,8 @@ function main(): void {
     { name: "read_file", arguments: { path: "../etc/passwd" } },
     { name: "run_code", arguments: { code: "let s=0; for(let i=1;i<=100;i++) s+=i; result=s;" } },
     { name: "run_code", arguments: { code: "require('child_process').exec('ls')" } },
+    { name: "query_table", arguments: { table: "users", filters: [{ column: "age", op: ">", value: 30 }] } },
+    { name: "query_table", arguments: { table: "secrets", filters: [] } },
   ];
   for (const call of directTests) {
     const r = executeToolCall(call);
@@ -371,6 +446,7 @@ function main(): void {
     "Search for MCP protocol",
     "Read the config file",
     "Run some JavaScript code",
+    "Query the users table",
     "Tell me a joke",
   ];
   for (const q of queries) {
@@ -396,6 +472,8 @@ function main(): void {
     { tool: "read_file", args: { path: "../../etc/passwd" } },
     { tool: "run_code", args: { code: "process.exit(0)" } },
     { tool: "calculator", args: { expression: "Function('return 1')()" } },
+    { tool: "query_table", args: { table: "users; DROP TABLE users", filters: [] } },
+    { tool: "query_table", args: { table: "users", filters: [{ column: "age", op: "LIKE", value: 30 }] } },
   ];
   for (const { tool, args } of securityTests) {
     const r = executeToolCall({ name: tool, arguments: args });

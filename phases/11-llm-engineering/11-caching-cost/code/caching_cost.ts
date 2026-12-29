@@ -656,7 +656,7 @@ function runDemo(): void {
   console.log("\n  [After: caching + routing + rate limiting]");
   const exactC = new ExactCache();
   const semanticC = new SemanticCache(0.75);
-  const trackerAfter = new CostTracker(1000.0);
+  const trackerAfter = new  (1000.0);
 
   for (const q of queries) {
     const messages: Message[] = [{ role: "user", content: q }];

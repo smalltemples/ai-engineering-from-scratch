@@ -94,16 +94,19 @@ const ModelName = {
   CLAUDE_SONNET: "claude-sonnet-5",
   GPT_4O: "gpt-4o",
   GPT_4O_MINI: "gpt-4o-mini",
+  GEMINI_3_5_FLASH_LITE: "gemini-3.5-flash-lite",
 } as const;
 
 type Model = (typeof ModelName)[keyof typeof ModelName];
 
-const ALL_MODELS: Model[] = [ModelName.CLAUDE_SONNET, ModelName.GPT_4O, ModelName.GPT_4O_MINI];
+const ALL_MODELS: Model[] = [ModelName.CLAUDE_SONNET, ModelName.GPT_4O, ModelName.GPT_4O_MINI, ModelName.GEMINI_3_5_FLASH_LITE];
 
 function resolvePrimaryModel(): Model {
   const override = (process.env.LLM_MODEL || "").trim();
   if (!override) return ModelName.CLAUDE_SONNET;
+  console.log('override', override);
   for (const model of ALL_MODELS) {
+    console.log('model', model);
     if (model === override) return model;
   }
   const known = ALL_MODELS.join(", ");
